@@ -45,6 +45,7 @@ from app.services.models.models import (
 
 from app.services.patient.patient_state import (
     build_patient_state,
+    split_list_entry,
 )
 from app.services.patient.knowledge_graph import build_patient_graph
 from app.services import graph_rag
@@ -105,6 +106,7 @@ router = APIRouter()
 # This cache is local to the running Python process.
 # It clears when the server restarts.
 _AI_EXTRACTION_CACHE: dict[str, dict] = {}
+_AI_EXTRACTION_CACHE_MAX = 200
 
 
 def now_iso():
@@ -340,9 +342,12 @@ def _extract_text_for_upload(
                 destination
             )
         except Exception as exc:
-            raise _ExtractionFailed(
-                f"OCR failed for this image ({exc})."
-            ) from exc
+            extracted_text = ""
+            ocr_failed[1] = f"{type(exc).__name__}: {exc}"
+            warnings.append(
+                "OCR could not read this image. The original image was retained "
+                "for vision-model analysis."
+            )
 
         methods[1] = "tesseract_ocr"
 
@@ -356,8 +361,8 @@ def _extract_text_for_upload(
                 "method": "tesseract_ocr",
                 "characters": len(extracted_text),
                 "ocr_attempted": True,
-                "ocr_error": None,
-                "status": "ok" if extracted_text.strip() else "no_text",
+                "ocr_error": ocr_failed.get(1),
+                "status": "failed" if 1 in ocr_failed else "ok" if extracted_text.strip() else "no_text",
             }
         )
 
@@ -528,13 +533,15 @@ async def graph_rag_query(request: dict[str, Any]):
     query = str(request.get("query") or "").strip()
     if not query or len(query) > 2000:
         raise HTTPException(status_code=422, detail="Enter a question (up to 2,000 characters).")
+    # Retrieval is blocking (vector search, graph file I/O); keep it off the event loop
+    # so one query does not stall every other request.
     try:
-        chunks = search_evidence(query, top_k=6)
+        chunks = await run_in_threadpool(search_evidence, query, top_k=6)
     except Exception:
         log.exception("GraphRAG text retrieval failed")
         chunks = []
-    graph_rag.ensure_seeded()
-    retrieved = graph_rag.query_graph(query, chunks)
+    await run_in_threadpool(graph_rag.ensure_seeded)
+    retrieved = await run_in_threadpool(graph_rag.query_graph, query, chunks)
     if not retrieved["context"].strip():
         return {"answer": "Insufficient evidence was found in the indexed text and knowledge graph to answer this question.", "citations": [], "graph": retrieved["graph"], "disclaimer": "Educational information only; not a diagnosis or treatment recommendation."}
     prompt = _graph_answer_prompt(query, retrieved["context"])
@@ -659,12 +666,12 @@ async def graph_rag_query_stream(request: dict[str, Any]):
                 }
             else:
                 try:
-                    chunks = search_evidence(query, top_k=6)
+                    chunks = await run_in_threadpool(search_evidence, query, top_k=6)
                 except Exception:
                     log.exception("GraphRAG streamed text retrieval failed")
                     chunks = []
-                graph_rag.ensure_seeded()
-                retrieved = graph_rag.query_graph(query, chunks)
+                await run_in_threadpool(graph_rag.ensure_seeded)
+                retrieved = await run_in_threadpool(graph_rag.query_graph, query, chunks)
             base = {"citations": retrieved["citations"], "graph": retrieved["graph"], "disclaimer": "Educational information only; not a diagnosis or treatment recommendation. Verify evidence and applicability with a qualified clinician.", "model": OLLAMA_MODEL, "generation_status": "ollama"}
             if not retrieved["context"].strip():
                 base["answer"] = "Insufficient evidence was found in the indexed text and knowledge graph to answer this question."
@@ -729,6 +736,8 @@ async def graph_rag_ingest(
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in {".pdf", ".md", ".markdown", ".txt"}:
         raise HTTPException(status_code=415, detail="Upload a PDF, Markdown, or TXT reference.")
+    if (getattr(file, "size", None) or 0) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Reference exceeds the 20 MB limit.")
     raw = await file.read()
     if len(raw) > 20 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Reference exceeds the 20 MB limit.")
@@ -821,6 +830,10 @@ async def upload_document(
                 "PNG, JPG, JPEG, TIF, TIFF, BMP, WEBP"
             ),
         )
+
+    # Reject oversized uploads before reading them fully into memory.
+    if (getattr(file, "size", None) or 0) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Maximum upload size is 25 MB.")
 
     content = await file.read()
 
@@ -1165,6 +1178,9 @@ async def improve_document_extraction(
 
     # Only a complete result is cached; partial results should be retried.
     if status == "completed":
+        # Bound the process-local cache so long-running servers do not grow without limit.
+        while len(_AI_EXTRACTION_CACHE) >= _AI_EXTRACTION_CACHE_MAX:
+            _AI_EXTRACTION_CACHE.pop(next(iter(_AI_EXTRACTION_CACHE)))
         _AI_EXTRACTION_CACHE[cache_key] = improved
 
     return {
@@ -1220,16 +1236,30 @@ async def extract_reassessment_facts(request: ReassessmentExtractRequest):
         "required": ["conditions", "medications", "allergies", "symptoms", "vitals", "labs", "clinical_notes"],
     }
     prompt = (
-        "Extract EVERY patient-specific fact explicitly reported below, even when the report does not call it new "
-        "or changed. The comparison step will determine what changed. Include all measured lab results and vitals, "
-        "with exact values and units. Exclude reference ranges, examples, and general education text. Do not infer, "
-        "diagnose, or convert values. Preserve medication doses. Leave absent categories empty. These are proposals "
-        "that a clinician must verify. Return JSON only.\n\n"
+        "Extract the patient-specific facts explicitly reported below. The comparison step decides what changed, "
+        "so include facts even when the report does not call them new.\n"
+        "Rules:\n"
+        "- One entity per list item: split 'Hypertension, Type 2 diabetes' into two conditions and "
+        "'Metformin, Amlodipine' into two medications. Preserve medication doses.\n"
+        "- conditions: diagnosed conditions only.\n"
+        "- symptoms: the short symptom name only, e.g. 'chest discomfort', 'shortness of breath'. Put onset times, "
+        "duration, severity, trends and status words (ongoing, worsening) in clinical_notes instead. A timing or "
+        "trend statement on its own is never a symptom.\n"
+        "- allergies: the allergen only, with the reaction in parentheses if stated, e.g. 'Penicillin (rash)'. "
+        "Statements such as 'no known drug allergies' are not allergies.\n"
+        "- vitals: keys blood_pressure, heart_rate, spo2, temperature, respiratory_rate. When several readings are "
+        "listed, use the most recent one. Copy the value and unit exactly as written.\n"
+        "- labs: measured results with exact value and unit; use the most recent result per test.\n"
+        "- clinical_notes: short findings copied from the report that do not fit the lists above.\n"
+        "Exclude reference ranges, examples, report headers and general education text. Do not infer, diagnose, or "
+        "convert values. Leave absent categories empty. These are proposals a clinician must verify. Return JSON only.\n\n"
         f"Report: {request.filename}\n{request.extracted_text[:24000]}"
     )
     fallback = _extract_labeled_reassessment_facts(request.extracted_text)
     try:
-        raw = await ollama_generate(prompt, schema, num_predict=500, temperature=0.0)
+        # 500 tokens truncated the JSON for longer reports, which then failed to
+        # parse and silently dropped to the labeled-text fallback.
+        raw = await ollama_generate(prompt, schema, num_predict=1500, temperature=0.0)
         facts = json.loads(raw)
     except Exception as exc:
         log.exception("Reassessment report extraction failed")
@@ -1243,6 +1273,17 @@ async def extract_reassessment_facts(request: ReassessmentExtractRequest):
         "extraction_source": "source_checked_model_proposals",
         "extraction_warning": "Only source-supported proposals were kept. Ambiguous multi-value lab rows may be omitted; verify them against the report and enter the current result manually.",
     }
+
+
+LIST_SPLIT_FIELDS = {"conditions", "medications", "allergies"}
+NEGATED_ENTRY = re.compile(r"(?i)^\s*(no|nil|none|not|denies|negative for|nkda|nka)\b")
+VITAL_KEY_ALIASES = {
+    "bloodpressure": "blood_pressure", "bp": "blood_pressure",
+    "heartrate": "heart_rate", "pulse": "heart_rate", "hr": "heart_rate",
+    "spo2": "spo2", "oxygensaturation": "spo2", "o2sat": "spo2", "sao2": "spo2",
+    "temperature": "temperature", "temp": "temperature",
+    "respiratoryrate": "respiratory_rate", "resprate": "respiratory_rate", "rr": "respiratory_rate",
+}
 
 
 def _sanitize_reassessment_facts(facts: dict[str, Any], source: str) -> dict[str, Any]:
@@ -1264,15 +1305,35 @@ def _sanitize_reassessment_facts(facts: dict[str, Any], source: str) -> dict[str
         values = facts.get(key, [])
         if not isinstance(values, list):
             continue
+        seen = {normalized(item) for item in clean[key]}
         for value in values:
-            if supported(value, 240 if key == "clinical_notes" else 120):
-                candidate = str(value).strip()
-                if candidate not in clean[key]:
-                    clean[key].append(candidate)
+            if not supported(value, 240 if key == "clinical_notes" else 120):
+                continue
+            # "No known drug allergies" / "denies chest pain" are absences, not entries.
+            if key != "clinical_notes" and NEGATED_ENTRY.search(str(value)):
+                continue
+            candidate = str(value).strip()
+            items = [candidate]
+            # Split joined entities ("Metformin, Amlodipine") so they compare item by
+            # item with the saved lists. Only split when every part is itself in the
+            # source; "Penicillin (rash, hives)" keeps its comma inside parentheses.
+            # Same rule as patient intake, so "Diabetes mellitus, type 2" stays whole.
+            if key in LIST_SPLIT_FIELDS:
+                parts = split_list_entry(candidate)
+                if len(parts) > 1 and all(supported(part, 120) for part in parts):
+                    items = parts
+            for item in items:
+                if normalized(item) not in seen:
+                    seen.add(normalized(item))
+                    clean[key].append(item)
 
     raw_vitals = facts.get("vitals", {})
     if isinstance(raw_vitals, dict):
-        for key, value in raw_vitals.items():
+        for raw_key, value in raw_vitals.items():
+            # The model may answer "Blood pressure", "BP" or "SpO2"; checking the raw
+            # key against "blood_pressure" sent BP values to the numeric pattern,
+            # which always rejected them.
+            key = VITAL_KEY_ALIASES.get(re.sub(r"[^a-z0-9]", "", str(raw_key).casefold()), str(raw_key))
             candidate = str(value or "").strip()
             # Vitals must be a single measured value; reject prose or merged cells.
             if key == "blood_pressure":
@@ -1706,6 +1767,8 @@ def create_care_plan(
             if request.review_decisions.get(f"next-{i}") == "approved"
         ]
         plan_data["review_state"] = "approved"
+        # The reassessment page shows when the plan was approved; nothing set this before.
+        plan_data["approved_at"] = plan_data.get("approved_at") or now
         event_type = "care_plan_approved"
     else:
         event_type = "care_plan_saved"

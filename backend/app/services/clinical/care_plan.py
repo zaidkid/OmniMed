@@ -42,8 +42,8 @@ def env_number(name: str, default: float) -> float:
         return default
 
 
-PLAN_NUM_PREDICT = int(env_number("OMNIMED_PLAN_NUM_PREDICT", 1400))
-PLAN_ANSWER_NUM_PREDICT = int(env_number("OMNIMED_PLAN_ANSWER_NUM_PREDICT", 1000))
+PLAN_NUM_PREDICT = int(env_number("OMNIMED_PLAN_NUM_PREDICT", 1000))
+PLAN_ANSWER_NUM_PREDICT = int(env_number("OMNIMED_PLAN_ANSWER_NUM_PREDICT", 600))
 PLAN_THINK_SECONDS = env_number("OMNIMED_PLAN_THINK_SECONDS", 8)
 PLAN_THINK_CHARS = int(env_number("OMNIMED_PLAN_THINK_CHARS", 800))
 PLAN_THINK = os.getenv(
@@ -51,8 +51,8 @@ PLAN_THINK = os.getenv(
 ).strip().lower() not in {"0", "off", "false", "no"}
 # Drop retrieved passages scoring below this. 0 disables the filter.
 MIN_EVIDENCE_SCORE = env_number("OMNIMED_PLAN_MIN_SCORE", 0)
-EVIDENCE_PER_QUERY = int(env_number("OMNIMED_PLAN_EVIDENCE_PER_QUERY", 3))
-MAX_EVIDENCE = int(env_number("OMNIMED_PLAN_MAX_EVIDENCE", 6))
+EVIDENCE_PER_QUERY = int(env_number("OMNIMED_PLAN_EVIDENCE_PER_QUERY", 2))
+MAX_EVIDENCE = int(env_number("OMNIMED_PLAN_MAX_EVIDENCE", 4))
 
 MAX_ATTEMPTS = 2  # one retry if the model returns invalid/empty core sections
 
@@ -476,7 +476,7 @@ def build_evidence_query(
         queries.append(f"{symptoms[0]} {conditions[0]}")
     if not queries:
         queries = [str(clinical_brief.get("summary", "")).strip()[:200]]
-    return _dedupe([q for q in queries if q])[:6]
+    return _dedupe([q for q in queries if q])[:3]
 
 
 async def retrieve_evidence(queries: str | list[str]) -> list[Any]:
@@ -608,12 +608,12 @@ QUALITY RULES (the plan must be specific to THIS patient):
   across sections.
 
 FIELDS:
-- clinical_objectives: 2-4 potential goals for clinician review.
-- pathway: 2-4 short sentences of plain prose. Start with the most urgent finding.
+- clinical_objectives: 1-3 potential goals for clinician review, one short sentence each.
+- pathway: 1-2 short sentences of plain prose. Start with the most urgent finding.
   No numbering and no bullet points.
-- monitoring: parameters a clinician may consider monitoring, tied to findings.
+- monitoring: up to 3 parameters a clinician may consider monitoring, tied to findings.
 - pending_information: results or history that are pending or missing for THIS
-  patient (name them). Do not write generic checklist items.
+  patient (name them). Do not write generic checklist items; keep each item under 18 words.
 - follow_up: follow-up considerations for the clinician, tied to findings.
 - safety_warnings: escalation concerns only. No generic disclaimer.
 - uncertainty: specific uncertainties that limit this draft.
@@ -628,7 +628,7 @@ CLINICAL BRIEF:
 {_brief_for_prompt(clinical_brief)}
 
 RETRIEVED EVIDENCE:
-{evidence_text[:3000]}
+{evidence_text[:2000]}
 
 ADDITIONAL CLINICIAN CONTEXT:
 {(clinician_note or "None provided")[:1500]}
@@ -653,7 +653,11 @@ def review_attempt(raw: str) -> tuple[dict[str, Any] | None, str]:
         plan = _coerce_result(extract_json(raw))
     except Exception as exc:  # invalid JSON, missing fields, wrong types
         return None, f"it was not valid against the schema ({exc})"
-    empty = _empty_core_fields(plan)
+    # Empty monitoring/follow-up arrays can be valid when the brief supplies
+    # no supported item. Avoid a second inference that may add generic text.
+    empty = ["clinical_objectives"] if not plan.get("clinical_objectives") else []
+    if not plan.get("pathway"):
+        empty.append("pathway")
     if empty:
         return plan, "it left these fields empty: " + ", ".join(empty)
     return plan, ""
@@ -726,7 +730,7 @@ async def generate_care_plan(
         result = await ollama_generate_with_meta(
             ctx.prompt + note,
             CARE_PLAN_SCHEMA,
-            num_predict=PLAN_NUM_PREDICT,
+            num_predict=PLAN_ANSWER_NUM_PREDICT,
             num_ctx=BRIEF_NUM_CTX,
         )
         plan, problem = review_attempt(result["text"])

@@ -748,6 +748,156 @@ def _normalize_sex(value: str) -> str:
         return normalized.title()
     return value.strip()
 
+
+# ------------------------------------------- labelled-section extraction (deterministic)
+# Works on whitespace-flattened text, so it behaves the same whether the PDF extractor
+# put a table row on one line or each cell on its own line. Nothing is inferred: every
+# value is copied from the source and tied to the source row it came from.
+SECTION_LABELS = (
+    "Patient ID", "Age / Sex", "Report date", "Location", "Conditions", "Medications",
+    "Allergies", "Reassessment", "Presenting complaint", "Interval history",
+    "Laboratory results", "Vital signs", "Other findings", "Notes",
+)
+_NUM = r"[-+]?\d+(?:\.\d+)?"
+_TEST = r"\s*(?P<test>[A-Za-z][A-Za-z0-9 \-/()%]*?)\s+"
+_LAB_END = (
+    r"(?P<unit>[^\s\d<>=-]\S*)\s+"
+    r"(?P<ref>[<>]=?\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*-\s*\d+(?:\.\d+)?)\s+"
+    r"(?P<flag>High|Low|Normal|Abnormal|Critical)\b"
+)
+LAB_ROW = re.compile(
+    _TEST + r"(?P<time>\d{1,2}:\d{2}|\d{4}-\d{2}-\d{2}(?:\s\d{1,2}:\d{2})?)\s+(?P<result>" + _NUM + r")\s+" + _LAB_END,
+    re.I,
+)
+LAB_HEAD = re.compile(r"Test\s+(?:Time|Date)\s+Result\s+Unit\s+Reference(?:\s+range)?\s+Flag", re.I)
+# Trend layout: one column per time point, e.g. "Test 07:00 10:00 13:00 Unit Reference Flag (13:00)".
+LAB_WIDE_HEAD = re.compile(r"Test\s+((?:\d{1,2}:\d{2}\s+)+)Unit\s+Reference\s+Flag(?:\s*\((\d{1,2}:\d{2})\))?")
+VITAL_PATTERNS = (
+    ("Blood pressure", r"(\d{2,3}/\d{2,3}\s*mmHg)"),
+    ("Heart rate", r"(\d{2,3}\s*bpm)"),
+    ("Temperature", r"(\d{2,3}(?:\.\d)?\s*°?\s*[FC])\b"),
+    ("SpO2", r"(\d{2,3}\s*%)"),
+)
+
+
+def _after_label(flat: str, label: str) -> Optional[str]:
+    """Text after `label` up to the next known label (case-sensitive: headings are capitalised)."""
+    start = re.search(rf"(?<!\w){re.escape(label)}(?!\w)", flat)
+    if not start:
+        return None
+    rest = flat[start.end():]
+    cuts = [
+        m.start()
+        for other in SECTION_LABELS
+        if other != label
+        for m in [re.search(rf"(?<!\w){re.escape(other)}(?!\w)", rest)]
+        if m
+    ]
+    return rest[: min(cuts, default=len(rest))].strip(" :-") or None
+
+
+def _mk(value: Optional[str], source: str, segs: list[Seg]) -> ExtractedField:
+    """A field whose value was copied from `source`; verified only if `source` is found in the text."""
+    if not value:
+        return ExtractedField()
+    i = _find_segment(source, segs)
+    if i is None:
+        return ExtractedField(
+            value=value, method="deterministic", needs_review=True,
+            review_reason="Source text could not be located; verify it.",
+        )
+    return ExtractedField(
+        value=value, source_text=source, page=segs[i].page, row=segs[i].row,
+        method="deterministic", verified=True,
+    )
+
+
+def _items(flat: str, label: str, segs: list[Seg]) -> list[ExtractedField]:
+    value = _after_label(flat, label)
+    if not value or re.match(r"(?i)(no known|none|nil|not documented)", value):
+        return []
+    return [_mk(item.strip(), value, segs) for item in re.split(r"\s*[;,]\s*", value) if item.strip()]
+
+
+def _lab(m: re.Match, time_: str, result: str, flag: Optional[str], segs: list[Seg]) -> ExtractedLabResult:
+    src = _collapse(m.group(0))
+    return ExtractedLabResult(
+        test=_mk(m.group("test").strip(), src, segs),
+        timestamp=_mk(time_, src, segs),
+        result=_mk(result, src, segs),
+        unit=_mk(m.group("unit"), src, segs),
+        reference_range=_mk(_collapse(m.group("ref")), src, segs),
+        flag=_mk(flag.capitalize() if flag else None, src, segs),
+    )
+
+
+def _labs(flat: str, segs: list[Seg]) -> list[ExtractedLabResult]:
+    section = _after_label(flat, "Laboratory results")
+    if not section:
+        return []
+    wide = LAB_WIDE_HEAD.search(section)
+    out: list[ExtractedLabResult] = []
+    if wide:
+        times = wide.group(1).split()
+        flag_time = wide.group(2)
+        row = re.compile(_TEST + r"(?P<vals>(?:(?:" + _NUM + r"|-)\s+){" + str(len(times)) + r"})" + _LAB_END, re.I)
+        for m in row.finditer(section, wide.end()):
+            for t, v in zip(times, m.group("vals").split()):
+                if v != "-":
+                    flag = m.group("flag") if flag_time in (None, t) else None
+                    out.append(_lab(m, t, v, flag, segs))
+        return out
+    section = LAB_HEAD.sub("", section, count=1)
+    for m in LAB_ROW.finditer(section):
+        out.append(_lab(m, m.group("time"), m.group("result"), m.group("flag"), segs))
+    return out
+
+
+def _vitals(flat: str, segs: list[Seg]) -> dict[str, ExtractedField]:
+    section = _after_label(flat, "Vital signs")
+    if not section:
+        return {}
+    rows = [
+        (m.group(1), m.group(2), m.group(0))
+        for m in re.finditer(r"(\d{1,2}:\d{2})\s+(.*?)(?=\s\d{1,2}:\d{2}\s|$)", section)
+    ] or [("", section, section)]
+    out: dict[str, ExtractedField] = {}
+    for time_, body, src in rows:
+        for name, pattern in VITAL_PATTERNS:
+            m = re.search(pattern, body, re.I)
+            if m:
+                out[f"{name} ({time_})" if time_ else name] = _mk(_collapse(m.group(1)), _collapse(src), segs)
+    return out
+
+
+def _extract_sections(text: str, segs: list[Seg]) -> dict[str, Any]:
+    flat = _collapse(text)
+
+    def scalar(label: str, first_token: bool = False) -> ExtractedField:
+        value = _after_label(flat, label)
+        if value and first_token:
+            value = value.split()[0]
+        return _mk(value, value or "", segs)
+
+    notes = []
+    for label in ("Presenting complaint", "Interval history", "Other findings", "Notes"):
+        value = _after_label(flat, label)
+        if value:
+            notes.append(_mk(value, value, segs))
+
+    return {
+        "patient_id": scalar("Patient ID", first_token=True),
+        "report_date": scalar("Report date", first_token=True),
+        "facility": scalar("Location"),
+        "conditions": _items(flat, "Conditions", segs),
+        "medications": _items(flat, "Medications", segs),
+        "allergies": _items(flat, "Allergies", segs),
+        "labs": _labs(flat, segs),
+        "vitals": _vitals(flat, segs),
+        "notes": notes,
+    }
+
+
 # ---------------------------------------------------------------- public API
 def _empty_counts() -> dict[str, int]:
     return {"labs": 0, "conditions": 0, "medications": 0, "allergies": 0, "notes": 0, "vitals": 0}
@@ -803,13 +953,13 @@ async def parse_medical_report(
     *,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Extract explicitly labelled demographics without inventing missing values.
+    """Extract labelled report fields deterministically, without inventing missing values.
 
-    Full LLM field mapping remains disabled in this workflow. Age and sex are
-    parsed deterministically because the upload validation requires these fields.
-    All other report content remains available to the caller as extracted text.
+    Age and sex come from explicitly labelled fields; conditions, medications, allergies,
+    laboratory rows and vital signs come from the report's labelled sections. Every value
+    is copied from the source text and tied to the row it came from. Nothing is diagnosed
+    or inferred. Full LLM field mapping remains disabled in this workflow.
     """
-    started = time.perf_counter()
     source = text or ""
     if not source.strip():
         return build_failed_report(
@@ -820,29 +970,29 @@ async def parse_medical_report(
         )
 
     age_field, sex_field = _extract_demographics(source)
+    sections = _extract_sections(source, _segments(source))
+
     warnings: list[str] = []
     if not age_field.value:
-        warnings.append(
-            "Age was not extracted from an explicitly labelled field. Confirm the patient's age."
-        )
+        warnings.append("Age was not extracted from an explicitly labelled field. Confirm the patient's age.")
     if not sex_field.value:
-        warnings.append(
-            "Sex was not extracted from an explicitly labelled field. Confirm the patient's sex."
-        )
+        warnings.append("Sex was not extracted from an explicitly labelled field. Confirm the patient's sex.")
+    if not sections["conditions"]:
+        warnings.append("No labelled conditions were found. Confirm the patient's diagnoses.")
+    if not sections["labs"]:
+        warnings.append("No laboratory table was recognised. Review the original report for results.")
 
-    segments = _segments(source)
-    fields = [age_field, sex_field]
-    verified_count = sum(1 for item in fields if item.verified)
-    review_count = sum(1 for item in fields if item.needs_review)
+    complete = bool(age_field.value and sex_field.value)
+    status = "completed" if complete else "partial"
     trace = {
-        "status": "completed" if age_field.value and sex_field.value else "partial",
-        "structuring_status": "completed" if age_field.value and sex_field.value else "partial",
+        "status": status,
+        "structuring_status": status,
         "complete": False,
-        "stage": "demographic_extraction",
+        "stage": "section_extraction",
         "provider": None,
         "model": None,
-        "method": "deterministic_labelled_field_extraction",
-        "reasoning_policy": "No diagnosis or unstated demographic values are inferred.",
+        "method": "deterministic_labelled_section_extraction",
+        "reasoning_policy": "No diagnosis or unstated value is inferred.",
         "input_characters": len(source),
         "chunks_total": 0,
         "chunks_completed": 0,
@@ -852,10 +1002,11 @@ async def parse_medical_report(
         "errors": [],
         "stages": [
             {
-                "id": "demographic_extraction",
-                "label": "Patient demographics",
-                "status": "completed" if age_field.value and sex_field.value else "partial",
-                "detail": "Extracted age and sex only when explicitly labelled in source text.",
+                "id": "section_extraction",
+                "label": "Labelled sections and demographics",
+                "status": status,
+                "detail": "Age, sex, conditions, medications, allergies, laboratory rows and vital signs "
+                          "were copied from labelled source text only.",
             },
             {
                 "id": "llm_mapping",
@@ -864,19 +1015,7 @@ async def parse_medical_report(
                 "detail": "Full LLM-based field mapping remains disabled; original extracted text is retained by the upload workflow.",
             },
         ],
-        "summary": {
-            "lab_rows_returned": 0,
-            "conditions": 0,
-            "medications": 0,
-            "allergies": 0,
-            "vitals": 0,
-            "notes": 0,
-            "scalar_fields_found": sum(
-                1 for value in (age_field, sex_field) if value.value
-            ),
-            "verified_fields": verified_count,
-            "fields_needing_review": review_count,
-        },
+        "summary": {},
     }
 
     report = StructuredMedicalReport(
@@ -884,7 +1023,20 @@ async def parse_medical_report(
         sex=sex_field,
         extraction_warnings=warnings,
         extraction_trace=trace,
+        **sections,
     )
+    fields = _all_fields(report)
+    report.extraction_trace["summary"] = {
+        "lab_rows_returned": len(report.labs),
+        "conditions": len(report.conditions),
+        "medications": len(report.medications),
+        "allergies": len(report.allergies),
+        "vitals": len(report.vitals),
+        "notes": len(report.notes),
+        "scalar_fields_found": sum(1 for k in SCALAR_FIELDS if getattr(report, k).value),
+        "verified_fields": sum(1 for f in fields if f.verified),
+        "fields_needing_review": sum(1 for f in fields if f.needs_review),
+    }
     return report.model_dump()
 
 

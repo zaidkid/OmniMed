@@ -82,42 +82,87 @@ function bindResultToPatientReport(result: Result, patientState: Record<string, 
     if (!nodes.some((node) => node.id === id)) nodes.push({ id, label: name, name, type, citation_ids: [1], provenance: [provenance] });
     return id;
   };
-  const diseases = Array.isArray(patientState.conditions)
+  const structuredDiseases = Array.isArray(patientState.conditions)
     ? patientState.conditions.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
     : [];
-  const diseaseTerms = ["Type 2 Diabetes", "Dengue Fever", "Hypertension", "Type 1 Diabetes", "Diabetes", "Asthma", "COPD", "Pneumonia", "Malaria"];
-  const detectedDiseases = diseaseTerms.filter((term) => new RegExp("\\b" + term.replace(/\s+/g, "\\s+") + "\\b", "i").test(reportText));
-  const diseaseNames = [...new Set([...diseases, ...detectedDiseases])];
+  const diseaseRules: Array<[string, RegExp]> = [
+    ["Type 2 Diabetes", /\b(?:type\s*2|type\s*ii|t2dm)\s+diabet(?:es|ic)|\bt2dm\b/i],
+    ["Type 1 Diabetes", /\b(?:type\s*1|type\s*i|t1dm)\s+diabet(?:es|ic)|\bt1dm\b/i],
+    ["Dengue Fever", /\bdengue(?:\s+fever)?\b/i],
+    ["Hypertension", /\bhypertension\b|\bhigh\s+blood\s+pressure\b/i],
+    ["Diabetes", /\bdiabet(?:es|ic)\b/i],
+    ["Asthma", /\basthma\b/i],
+    ["COPD", /\bCOPD\b|\bchronic\s+obstructive\s+pulmonary\b/i],
+    ["Pneumonia", /\bpneumonia\b/i],
+    ["Malaria", /\bmalaria\b/i],
+    ["COVID-19", /\bCOVID(?:-19)?\b/i],
+    ["Tuberculosis", /\btuberculosis\b|\bTB\b/i],
+  ];
+  const normalizeDisease = (value: string) => {
+    const rule = diseaseRules.find(([, pattern]) => pattern.test(value));
+    return rule?.[0] ?? value.trim();
+  };
+  const diseaseNames = [...new Set([
+    ...structuredDiseases.map(normalizeDisease),
+    ...diseaseRules.filter(([, pattern]) => pattern.test(reportText)).map(([name]) => name),
+  ])];
   const addFact = (name: string, type: "Symptom" | "Test_Items", relation: string, diseaseName: string) => {
     const source = addNode(name, type), target = addNode(diseaseName, "Disease");
     const id = source + "|" + relation + "|" + target;
     if (!edges.some((edge) => edge.id === id)) edges.push({ id, source, target, type: relation, citation_ids: [1], provenance: [provenance] });
   };
-  const symptomTerms = ["Fever", "Headache", "Muscle aches", "Nausea", "Vomiting", "Bleeding", "Abdominal pain"];
+  const symptomRules: Array<[string, RegExp]> = [
+    ["Fever", /\bfevers?\b/i], ["Headache", /\bheadaches?\b/i],
+    ["Muscle aches", /\b(?:myalgia|myalgias|muscle\s+aches?|muscle\s+pains?)\b/i],
+    ["Nausea", /\bnausea\b/i], ["Vomiting", /\bvomit(?:ing)?\b/i],
+    ["Bleeding", /\bbleed(?:ing)?\b/i], ["Abdominal pain", /\babdominal\s+pain\b/i],
+    ["Rash", /\brash\b/i], ["Fatigue", /\bfatigue\b/i],
+    ["Cough", /\bcough\b/i], ["Shortness of breath", /\bshortness\s+of\s+breath\b|\bdyspnea\b/i],
+  ];
   const reportSymptoms = Array.isArray(patientState.symptoms)
     ? patientState.symptoms.filter((item): item is string => typeof item === "string" && Boolean(item.trim()))
     : [];
-  const symptoms = [...new Set([...reportSymptoms, ...symptomTerms.filter((term) => new RegExp("\\b" + term.replace(" ", "\\s+") + "\\b", "i").test(reportText))])];
+  const symptoms = [...new Set([
+    ...reportSymptoms,
+    ...symptomRules.filter(([, pattern]) => pattern.test(reportText)).map(([name]) => name),
+  ])];
   const timeline = Array.isArray(patientState.timeline) ? patientState.timeline : [];
   const labNames = timeline.flatMap((item) => item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string" ? [String((item as Record<string, unknown>).name)] : []);
-  const testTerms = ["Dengue NS1 antigen", "Platelet count", "White blood cell count", "Complete blood count", "Hematocrit", "HbA1c", "Fasting blood glucose", "2-hour blood glucose"];
-  const reportTests = testTerms.filter((term) => {
-    if (term === "Platelet count") return /\bplatelet(?:s)?\b/i.test(reportText);
-    if (term === "White blood cell count") return /\b(?:white[ -]cell|white blood cell|wbc)\b/i.test(reportText);
-    if (term === "Dengue NS1 antigen") return /\bns1\b/i.test(reportText);
-    return new RegExp("\\b" + term.replace(/\s+/g, "\\s+") + "\\b", "i").test(reportText);
-  });
+  const testRules: Array<[string, RegExp]> = [
+    ["Dengue NS1 antigen", /\bNS1\b/i], ["Platelet count", /\bplatelet(?:s)?\b/i],
+    ["White blood cell count", /\b(?:white[ -]blood[ -]cell|WBC)\b/i],
+    ["Complete blood count", /\b(?:complete blood count|CBC)\b/i],
+    ["Hematocrit", /\bhematocrit\b|\bhaematocrit\b/i],
+    ["HbA1c", /\b(?:HbA1c|A1C)\b/i], ["Fasting blood glucose", /\bfasting (?:blood )?glucose\b/i],
+    ["2-hour blood glucose", /\b2[ -]?hour (?:blood )?glucose\b|\b2h glucose\b/i],
+    ["Random blood glucose", /\brandom (?:blood|plasma) glucose\b/i],
+  ];
+  const reportTests = testRules.filter(([, pattern]) => pattern.test(reportText)).map(([name]) => name);
   const testNames = [...new Set([...labNames, ...reportTests])];
   diseaseNames.forEach((disease) => addNode(disease, "Disease"));
+  if (!diseaseNames.length) {
+    symptoms.forEach((symptom) => addNode(symptom, "Symptom"));
+    testNames.forEach((test) => addNode(test, "Test_Items"));
+  }
   for (const disease of diseaseNames) {
     for (const symptom of symptoms) addFact(symptom, "Symptom", "Symptom_Disease", disease);
     for (const test of testNames) addFact(test, "Test_Items", "Test_Items_Disease", disease);
   }
-  if (!diseaseNames.length) return { ...result, citations: [citation], graph: { nodes: [], edges: [] } };
+  const facts = edges.slice(0, 8).map((edge) => {
+    const source = nodes.find((node) => node.id === edge.source)?.label;
+    const target = nodes.find((node) => node.id === edge.target)?.label;
+    return source && target ? `${source} is linked to ${target} in the uploaded report [1].` : "";
+  }).filter(Boolean);
   return {
     ...result,
+    answer: facts.length
+      ? facts.join(" ")
+      : nodes.length
+        ? "These symptoms and tests are explicitly mentioned in the uploaded report [1]; no condition was linked because none was explicitly identified."
+        : "No supported disease, symptom, or test terms could be extracted from the uploaded report. Review the extracted text and original file.",
     citations: [citation],
     graph: { nodes, edges },
+    disclaimer: "Extracted report mentions are not a diagnosis. Verify against the original report and clinician assessment.",
   };
 }
 
@@ -271,13 +316,29 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
   }, [patientState]);
 
   useEffect(() => {
-    if (!patientId || !patientState) return;
+    if (!patientId || !patientState) {
+      lastAutoQuery.current = "";
+      setResult(null);
+      setBusy(false);
+      setStreamText("");
+      return;
+    }
     const conditions = Array.isArray(patientState.conditions) ? patientState.conditions.filter((x): x is string => typeof x === "string") : [];
     const query = conditions.length ? `What retrieved evidence connects to ${conditions.join(", ")}?` : "What clinical evidence is available in this uploaded report?";
     if (lastAutoQuery.current === `${refreshKey}:${query}`) return;
     lastAutoQuery.current = `${refreshKey}:${query}`;
-    setQuestion(query); void submit(query);
-  }, [patientId, patientState, refreshKey, submit]);
+    setQuestion(query);
+    setError("");
+    setBusy(false);
+    setStreamText("");
+    const reportResult: Result = {
+      answer: "Building report-linked evidence from the uploaded text.",
+      citations: [],
+      graph: { nodes: [], edges: [] },
+      disclaimer: "Extracted report mentions are not a diagnosis. Verify against the original report and clinician assessment.",
+    };
+    setResult(bindResultToPatientReport(reportResult, patientState));
+  }, [patientId, patientState, refreshKey]);
 
   const graphNodes = result?.graph.nodes ?? EMPTY_NODES;
   const graphEdges = result?.graph.edges ?? EMPTY_EDGES;
@@ -492,7 +553,7 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
           <line className="gg-edge-hit" x1={x1} y1={y1} x2={x2} y2={y2} />
           <line className={`gg-edge ${hot ? "hot" : ""} ${arrow ? "arrow" : ""}`} style={hot ? undefined : { stroke: colorFor(na.type, na.label), strokeOpacity: 0.5 }} x1={x1} y1={y1} x2={x2} y2={y2} />
           {shown && relevant && <line className="gg-flow" x1={x1} y1={y1} x2={x2} y2={y2} style={{ stroke: borderFor(na.type, na.label) }} />}
-          <text className="gg-edge-label" x={mx} y={my - 3} transform={`rotate(${angle} ${mx} ${my})`}>{edge.type}</text>
+          {!compact && scale >= 1.1 && <text className="gg-edge-label" x={mx} y={my - 3} transform={`rotate(${angle} ${mx} ${my})`}>{edge.type}</text>}
         </g>;
       })}
       {graphNodes.map((node, ni) => {
@@ -500,14 +561,14 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
         const shown = visibleIds.has(node.id);
         const relevant = nodeRelevant(node);
         const hot = node.id === focusId || (chipFilter !== null && relevant);
-        const r = radiusOf(node), max = node.type === "Disease" ? 11 : 8;
+        const r = radiusOf(node) * (compact ? 1.15 : 1), max = node.type === "Disease" ? 12 : 10;
         return <g key={node.id} className={`gg-node ${!relevant ? "dim" : ""} ${hot ? "hot" : ""} ${pinnedNodeId === node.id ? "pinned" : ""}`} transform={`translate(${p.x} ${p.y})`} onPointerDown={(e) => nodeDown(node.id, e)} onMouseEnter={(e) => { showTooltip("node", node.id, e); setItemCitations(node); }} onMouseMove={(e) => showTooltip("node", node.id, e)} onMouseLeave={scheduleTooltipHide} onFocus={(e) => { focusTooltip("node", node.id, e.currentTarget); setItemCitations(node); }} onBlur={clearHover} onClick={() => void openNode(node)} onDoubleClick={() => void expandNode(node)} tabIndex={0} role="button" aria-label={`${node.label}, ${node.type}. Double-click to expand neighbors.`} style={{ opacity: shown ? undefined : 0.12 }}>
           <g className="gg-inner">
             <circle className="gg-halo" r={r + (node.type === "Disease" ? 12 : 8)} fill={colorFor(node.type, node.label)} style={{ animationDelay: `${-(ni % 6) * 0.5}s` }} />
             <circle className="gg-body" r={r} fill={`url(#gg-g-${colorFor(node.type, node.label).slice(1)})`} stroke={borderFor(node.type, node.label)} />
             <circle r={r} fill="url(#gg-rim)" pointerEvents="none" />
             <ellipse cx={-r * 0.28} cy={-r * 0.5} rx={r * 0.5} ry={r * 0.26} fill="url(#gg-shine)" pointerEvents="none" />
-            <text y={4} style={LIGHT.has(node.type) ? { fill: "#1c2733", stroke: "none" } : undefined}>{node.label.length > max ? `${node.label.slice(0, max - 1)}…` : node.label}</text>{hot && node.label.length > max && <text className="gg-full" y={r + 17}>{node.label}</text>}
+            <text y={4} textLength={Math.min((node.label.length > max ? max : node.label.length) * (compact ? 8 : 7), r * 1.68)} lengthAdjust="spacingAndGlyphs" style={LIGHT.has(node.type) ? { fill: "#1c2733", stroke: "none" } : undefined}>{node.label.length > max ? `${node.label.slice(0, max - 1)}…` : node.label}</text>{hot && node.label.length > max && <text className="gg-full" y={r + 17}>{node.label}</text>}
           </g>
         </g>;
       })}
@@ -583,7 +644,7 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
     .gg-tip-head{display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px;font-weight:800}.gg-badge{padding:3px 8px;border-radius:999px;color:#fff;font-size:9px;font-weight:700;white-space:nowrap;display:inline-block}
     .gg-tip-meta{font-size:10px;color:#718096;margin:8px 0 4px}.gg-tip-snippet{font-size:10px;line-height:1.5;color:#40556b;background:#f2f6fd;padding:8px;border-radius:9px}
     .gg-confidence{height:5px;background:#e6edf8;border-radius:99px;margin:8px 0;overflow:hidden}.gg-confidence span{display:block;height:100%;background:linear-gradient(90deg,#27c99a,#4f8cff)}.gg-tip-link{font-size:10px;color:var(--brand)}
-    .gg-empty{padding:22px 12px;text-align:center;color:#7b8da0;font-size:12px}.gg-error{color:#b42318;background:#fff2f0;padding:9px 11px;border-radius:10px;font-size:11px}.gg-notice{color:#166b4b;background:#edfaf3;padding:8px 10px;border-radius:9px;font-size:10px}
+    .gg-empty{padding:22px 12px;text-align:center;color:#7b8da0;font-size:12px}.compact .gg-compact-empty{padding:10px 2px 2px;text-align:left;line-height:1.5}.gg-error{color:#b42318;background:#fff2f0;padding:9px 11px;border-radius:10px;font-size:11px}.gg-notice{color:#166b4b;background:#edfaf3;padding:8px 10px;border-radius:9px;font-size:10px}
     .gg-small{font-size:10px;color:#718096}.gg-footer{font-size:10px;color:#8a9aab;margin:9px 0 0}
     .gg-overlay{position:fixed;inset:0;z-index:1100;background:rgba(15,30,60,.55);backdrop-filter:blur(4px);display:grid;place-items:center;padding:3vh 3vw}
     .gg-modal{width:100%;max-width:1500px;height:100%;max-height:94vh;overflow:hidden;display:flex;flex-direction:column;padding:16px 18px}.gg-modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px}.gg-modal-head h2{font-size:16px;margin:0}
@@ -605,9 +666,9 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
     </div>, document.body);
 
   if (compact) {
-    return <section className="graphrag compact">
+    return <section id="clinical-intelligence-card" className="graphrag compact">
       {styles}
-      <div className="gg-head"><div className="gg-icon"><Network size={18} /></div><div><h2>Evidence graph</h2></div>{result && graphNodes.length > 0 && <button ref={openBtnRef} type="button" className="gg-tool gg-expand" aria-label="Expand knowledge graph" onClick={() => setOpen(true)}><Maximize2 size={14} /></button>}</div>
+      <div className="gg-head"><div className="gg-icon"><Network size={18} /></div><div><h2>Clinical Intelligence</h2><p>Connected patient evidence</p></div>{result && graphNodes.length > 0 && <button ref={openBtnRef} type="button" className="gg-tool gg-expand" aria-label="Expand knowledge graph" onClick={() => setOpen(true)}><Maximize2 size={14} /></button>}</div>
       {error && <p className="gg-error" role="alert">{error}</p>}
       {result ? <>
         {graphNodes.length ? <div className="gg-compact-canvas">{graphSvg(false)}</div> : <div className="gg-empty gg-nograph">{busy ? "Building graph…" : "No graph to show: no linked condition, symptom or test was found in this report."}</div>}
@@ -618,7 +679,18 @@ export default function KnowledgeGraphPanel({ patientId, patientState, refreshKe
           <p className="gg-disclaimer">{result.disclaimer}</p>
           <p className="gg-meta">{graphNodes.length} nodes · {graphEdges.length} relationships · {result.citations.length} citations · hover a node for its label and evidence</p>
         </div>
-      </> : <div className="gg-empty">{busy ? "Preparing evidence graph…" : patientId ? `Preparing evidence graph for ${patientId}…` : "No graph yet."}</div>}
+      </> : <div className="gg-empty gg-compact-empty">
+        <svg className="gg-preview-graph" viewBox="0 0 320 150" role="img" aria-label="Illustrative network preview, not patient evidence">
+          <g className="gg-preview-links"><path d="M160 74 72 39M160 74 95 120M160 74 244 35M160 74 250 112M160 74 160 18M160 74 58 78" /></g>
+          <g className="gg-preview-nodes">
+            <circle cx="160" cy="74" r="21" className="hub" /><circle cx="72" cy="39" r="12" className="test" /><circle cx="95" cy="120" r="13" className="history" /><circle cx="244" cy="35" r="13" className="guideline" /><circle cx="250" cy="112" r="12" className="observation" /><circle cx="160" cy="18" r="10" className="record" /><circle cx="58" cy="78" r="10" className="record" />
+            <path className="hub-mark" d="M160 65v18M151 74h18" />
+          </g>
+          <g className="gg-preview-labels"><text x="160" y="110" textAnchor="middle">PATIENT RECORD</text><text x="48" y="24">TESTS</text><text x="80" y="145">HISTORY</text><text x="225" y="17">GUIDELINES</text></g>
+        </svg>
+        <strong className="gg-preview-title">Illustrative graph preview</strong>
+        <span>{busy ? "Building the patient-specific evidence graph..." : "Upload a report to build connected patient evidence."}</span>
+      </div>}
       {modal}{tooltipEl}
     </section>;
   }

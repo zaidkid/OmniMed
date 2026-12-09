@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Activity, BrainCircuit, Clock3, Database, Info,
+  Activity, BrainCircuit, Clock3, Database,
   RefreshCw, Server, ShieldCheck, X, Zap,
 } from "lucide-react";
 import { API } from "../Ui";
@@ -17,7 +17,7 @@ type Service = {
   data?: unknown;
   checkedAt?: string;
 };
-type Props = { filename: string; patientId: string; characters: number; children?: React.ReactNode };
+type Props = { children?: React.ReactNode };
 
 const OK = /^(ok|healthy|online|ready|running|connected|available|success|green|up)$/i;
 const BAD = /^(disconnected|down|error|failed|offline|unavailable|red)$/i;
@@ -133,26 +133,28 @@ function StatusCard({ service, icon, onDetails }: {
             {LABELS[service.state]}
           </span>
         </div>
-        <p className="omni-service-subtitle">{service.subtitle}</p>
-        <p className="omni-service-detail">{service.detail}</p>
-        <button className="omni-text-button" onClick={onDetails} type="button">
-          View technical details ↗
-        </button>
+        <div className="omni-service-meta-row">
+          <p className="omni-service-detail">{service.detail}</p>
+          <button className="omni-text-button" onClick={onDetails} type="button" aria-label={`View details for ${service.title}`}>
+            Details
+          </button>
+        </div>
       </div>
     </div>
   );
 }
 
-function Panel({ icon, color, title, subtitle, action, children }: {
+function Panel({ icon, color, title, subtitle, action, id, children }: {
   icon: React.ReactNode;
   color: string;
   title: string;
   subtitle: string;
   action?: React.ReactNode;
+  id?: string;
   children: React.ReactNode;
 }) {
   return (
-    <section className="omni-panel">
+    <section className="omni-panel" id={id}>
       <div className="omni-panel-heading">
         <div className={`omni-heading-icon ${color}`}>{icon}</div>
         <div className="omni-panel-heading-text">
@@ -173,7 +175,7 @@ const Row = ({ label, children, brk }: { label: string; children: React.ReactNod
   </div>
 );
 
-export default function StatusSidebar({ filename, patientId, characters, children }: Props) {
+export default function StatusSidebar({ children }: Props) {
   const [services, setServices] = useState(initial);
   const [refreshing, setRefreshing] = useState(false);
   const [details, setDetails] = useState<string | null>(null);
@@ -257,6 +259,8 @@ export default function StatusSidebar({ filename, patientId, characters, childre
   }, [refresh]);
 
   const allOnline = Object.values(services).every((s) => s.state === "online");
+  const offlineCount = Object.values(services).filter((s) => s.state === "offline").length;
+  const summaryState = allOnline ? "healthy" : offlineCount ? "offline" : "checking";
   const llm = services.llm;
   const open = details ? services[details] : null;
 
@@ -269,12 +273,12 @@ export default function StatusSidebar({ filename, patientId, characters, childre
 
   return (
     <aside className="omni-right-sidebar">
-      {children}
       <Panel
+        id="system-health-panel"
         icon={<Activity size={18} />}
         color="green"
-        title="System Status"
-        subtitle="Real-time status of OmniMed services"
+        title="Health at a Glance"
+        subtitle="Live status of connected services"
         action={
           <button
             className="omni-icon-button"
@@ -287,9 +291,9 @@ export default function StatusSidebar({ filename, patientId, characters, childre
           </button>
         }
       >
-        <div className={`omni-system-summary ${allOnline ? "healthy" : ""}`}>
-          <span className="omni-status-dot" />
-          {allOnline ? "All services report healthy" : "Service readiness"}
+        <div className={`omni-system-summary ${summaryState}`}>
+          <span className={`omni-status-dot ${summaryState}`} />
+          {allOnline ? "All services report healthy" : offlineCount ? `${offlineCount} service${offlineCount === 1 ? " is" : "s are"} offline` : "Checking service readiness"}
         </div>
 
         <div className="omni-service-list">
@@ -350,13 +354,7 @@ export default function StatusSidebar({ filename, patientId, characters, childre
         </Row>
       </Panel>
 
-      <Panel icon={<Info size={18} />} color="blue" title="Workspace Info" subtitle="Current session">
-        <Row label="Environment">Development</Row>
-        <Row label="API Base URL" brk>{API}</Row>
-        <Row label="Document" brk>{filename || "None uploaded"}</Row>
-        <Row label="Patient ID">{patientId || "Not selected"}</Row>
-        <Row label="Characters">{characters.toLocaleString()}</Row>
-      </Panel>
+      {children}
 
       <section className="omni-safety-note">
         <ShieldCheck size={17} />

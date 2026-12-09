@@ -25,7 +25,6 @@ from app.services.clinical.care_plan import (
     PLAN_ANSWER_NUM_PREDICT,
     PLAN_NUM_PREDICT,
     PLAN_THINK,
-    PLAN_THINK_CHARS,
     PLAN_THINK_SECONDS,
     build_context,
     build_evidence_query,
@@ -90,6 +89,8 @@ async def _events(req: CarePlanRequest) -> AsyncIterator[str]:
                 yield ev("stage", stage="reason")
             text, drafting = "", False
             generation_started = time.perf_counter()
+            thinking_display_started: float | None = None
+            thinking_display_closed = False
 
             async for item in ollama_generate_stream(
                 ctx.prompt + note,
@@ -97,17 +98,29 @@ async def _events(req: CarePlanRequest) -> AsyncIterator[str]:
                 num_predict=PLAN_NUM_PREDICT,
                 think=PLAN_THINK and attempt == 0,  # the retry skips thinking for speed
                 num_ctx=BRIEF_NUM_CTX,  # same as warm-up: no model reload
-                think_budget_seconds=PLAN_THINK_SECONDS,
-                think_budget_chars=PLAN_THINK_CHARS,
+                # Do not cancel and restart Ollama just to hide reasoning; that
+                # repeats prompt evaluation and delays the completed plan.
+                think_budget_seconds=None,
+                think_budget_chars=None,
                 answer_num_predict=PLAN_ANSWER_NUM_PREDICT,
             ):
                 kind = item["type"]
                 if kind == "first_token":
                     yield ev("log", level="info", message=f"First model output after {item['seconds']:.1f}s")
                 elif kind == "thinking":
-                    yield ev("thinking", text=item["text"])
+                    if thinking_display_started is None:
+                        thinking_display_started = time.perf_counter()
+                    elapsed = time.perf_counter() - thinking_display_started
+                    if elapsed < PLAN_THINK_SECONDS:
+                        yield ev("thinking", text=item["text"])
+                    elif not thinking_display_closed:
+                        thinking_display_closed = True
+                        yield ev("thinking_end", seconds=PLAN_THINK_SECONDS, limited=True)
                 elif kind == "thinking_end":
-                    yield ev("thinking_end", seconds=item.get("seconds"), limited=bool(item.get("limited")))
+                    if not thinking_display_closed:
+                        thinking_display_closed = True
+                        actual = float(item.get("seconds") or 0)
+                        yield ev("thinking_end", seconds=min(actual, PLAN_THINK_SECONDS), limited=actual > PLAN_THINK_SECONDS)
                 elif kind == "thinking_budget":
                     yield ev("log", level="info", message=f"Reasoning budget reached after {item['seconds']} s; drafting now")
                 elif kind == "thinking_unsupported":

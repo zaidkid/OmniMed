@@ -46,8 +46,9 @@ OLLAMA_MODEL = os.getenv(
     "qwen3:4b"
 )
 
-# Optional multimodal model; deliberately separate from the text-only model.
-OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "").strip()
+# Keep vision separate from the text model. The default is installed in the
+# OmniMed development environment and can be overridden for other deployments.
+OLLAMA_VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "qwen3-vl:2b").strip()
 
 REQUIRE_EVIDENCE_FOR_CLINICAL_OUTPUT = (
     os.getenv(

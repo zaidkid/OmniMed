@@ -1,4 +1,3 @@
-
 "use client";
 
 import Link from "next/link";
@@ -6,6 +5,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
+  ArrowRight,
+  Bell,
   CheckCircle2,
   ChevronRight,
   ChevronDown,
@@ -14,6 +15,7 @@ import {
   LogOut,
   FileText,
   LoaderCircle,
+  Network,
   Search,
   ShieldCheck,
   Sparkles,
@@ -72,6 +74,15 @@ const BRIEF_QUESTION =
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"]);
 const isImageFile = (name: string) => IMAGE_EXTENSIONS.has(name.slice(name.lastIndexOf(".")).toLowerCase());
 
+// Placeholder until notifications are wired to real data. Set to 0 to hide the badge.
+const NOTIFICATION_COUNT = 3;
+
+function greetingForHour(hour: number): string {
+  if (hour < 12) return "Good Morning";
+  if (hour < 17) return "Good Afternoon";
+  return "Good Evening";
+}
+
 function extractId(text: string): string {
   const patterns = [
     /(?:^|\n)\s*Patient\s*(?:ID|Identifier)\s*:?\s*([A-Za-z0-9_-]+)/i,
@@ -127,6 +138,30 @@ function extractedList(value: unknown): string[] {
   return [...new Set(value.map(extractedValue).filter(Boolean))];
 }
 
+// Symptoms are read from the report text itself (never inferred); negated mentions are skipped.
+const SYMPTOM_TERMS = [
+  "chest pain", "chest discomfort", "shortness of breath", "dyspnea", "palpitations",
+  "dizziness", "syncope", "nausea", "vomiting", "fever", "cough", "headache", "fatigue", "abdominal pain",
+];
+const NEGATION = /\b(?:no|denies|without|negative for)\s+(?:\w+\s+){0,2}$/;
+
+function symptomsFromText(text: string): string[] {
+  const lower = text.toLowerCase();
+  return SYMPTOM_TERMS.filter((term) =>
+    [...lower.matchAll(new RegExp(term, "g"))].some(
+      (m) => !NEGATION.test(lower.slice(Math.max(0, (m.index ?? 0) - 25), m.index ?? 0)),
+    ),
+  );
+}
+
+// Gaps the report itself states (e.g. "onset time not documented"), quoted as missing information.
+const REPORTED_GAPS: [RegExp, string][] = [
+  [/onset time (?:is |was )?not documented/i, "Exact symptom onset time is not documented."],
+  [/interpretation pending/i, "Formal ECG interpretation is pending clinician review."],
+  [/prior ecg not available/i, "Prior ECG is not available for comparison."],
+  [/egfr not yet calculated/i, "eGFR has not yet been calculated."],
+];
+
 function patientContextFromReport(report: unknown, rawText: string, sourceTitle: string) {
   const source = report && typeof report === "object"
     ? report as Record<string, unknown>
@@ -134,6 +169,7 @@ function patientContextFromReport(report: unknown, rawText: string, sourceTitle:
   const conditions = extractedList(source.conditions);
   const medications = extractedList(source.medications);
   const allergies = extractedList(source.allergies);
+  const symptoms = symptomsFromText(rawText);
   const labs = Array.isArray(source.labs) ? source.labs : [];
   const timeline = labs.flatMap((item) => {
     if (!item || typeof item !== "object") return [];
@@ -154,10 +190,13 @@ function patientContextFromReport(report: unknown, rawText: string, sourceTitle:
   const rawVitals = source.vitals && typeof source.vitals === "object"
     ? source.vitals as Record<string, unknown>
     : {};
+  // Vitals may carry a time suffix, e.g. "Blood pressure (10:00)"; use the latest reading.
+  const norm = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
   const vital = (key: string, aliases: string[] = []) => {
-    const wanted = new Set([key, ...aliases].map((name) => name.toLowerCase().replace(/[^a-z0-9]/g, "")));
-    const entry = Object.entries(rawVitals).find(([name]) => wanted.has(name.toLowerCase().replace(/[^a-z0-9]/g, "")));
-    return entry ? extractedValue(entry[1]) || undefined : undefined;
+    const wanted = [key, ...aliases].map(norm);
+    const matches = Object.entries(rawVitals).filter(([name]) => wanted.some((w) => norm(name).startsWith(w)));
+    const latest = matches[matches.length - 1];
+    return latest ? extractedValue(latest[1]) || undefined : undefined;
   };
   const numericVital = (key: string, aliases: string[] = []) => {
     const value = vital(key, aliases);
@@ -178,14 +217,15 @@ function patientContextFromReport(report: unknown, rawText: string, sourceTitle:
     conditions,
     medications,
     allergies,
-    symptoms: [] as string[],
+    symptoms,
     timeline,
     vitals,
     notes: [rawText],
     missing_information: [
       ...(!conditions.length ? ["Confirm relevant diagnoses and conditions."] : []),
-      "Confirm current symptoms and clinical history.",
+      ...(!symptoms.length ? ["Confirm current symptoms and clinical history."] : []),
       ...(!timeline.length ? ["Verify recent laboratory results."] : []),
+      ...REPORTED_GAPS.filter(([pattern]) => pattern.test(rawText)).map(([, message]) => message),
     ],
   };
 }
@@ -229,12 +269,15 @@ export default function HomePage() {
   const [uploadedDocs, setUploadedDocs] = useState<UploadedDoc[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [visionBusyId, setVisionBusyId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [brief, setBrief] = useState<Obj | null>(null);
   const [requestJson, setRequestJson] = useState<unknown>(null);
   const [search, setSearch] = useState("");
   const [health, setHealth] = useState<BackendHealth>("checking");
+  const [greeting, setGreeting] = useState("Welcome");
+  const [avatarOk, setAvatarOk] = useState(false);
 
   const uploaded =
     uploadedDocs.find((doc) => doc.localId === selectedId) ?? null;
@@ -268,6 +311,19 @@ export default function HomePage() {
     },
     [uploaded?.localId, uploaded?.structured_report, uploaded?.vision_summary, text],
   );
+
+  // Set the greeting on the client so server and browser time zones cannot mismatch.
+  useEffect(() => {
+    setGreeting(greetingForHour(new Date().getHours()));
+  }, []);
+
+  // Use /public/avatar.jpg only if it actually exists; otherwise keep the initials.
+  useEffect(() => {
+    const probe = new window.Image();
+    probe.onload = () => setAvatarOk(true);
+    probe.onerror = () => setAvatarOk(false);
+    probe.src = "/avatar.jpg";
+  }, []);
 
   // Close the profile dropdown when clicking outside or pressing Escape.
   useEffect(() => {
@@ -336,6 +392,41 @@ export default function HomePage() {
     fileRef.current?.click();
   }
 
+  async function analyzeUploadedImage(doc: UploadedDoc) {
+    if (!doc.document_id) {
+      setUploadedDocs((previous) => previous.map((item) => item.localId === doc.localId
+        ? { ...item, vision_error: "The uploaded image has no document ID. Upload it again before analysis." }
+        : item));
+      return;
+    }
+
+    setVisionBusyId(doc.localId);
+    setUploadedDocs((previous) => previous.map((item) => item.localId === doc.localId
+      ? { ...item, vision_error: undefined }
+      : item));
+    try {
+      const response = await fetch(API + "/api/documents/vision-summarize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          document_id: doc.document_id,
+          patient_id: doc.patient_id || patientId.trim() || "OMNI-DEMO-001",
+        }),
+      });
+      const vision = (await readResponse(response)) as VisionSummary;
+      setUploadedDocs((previous) => previous.map((item) => item.localId === doc.localId
+        ? { ...item, vision_summary: vision, vision_error: undefined, vision_available: true, vision_model: vision.model }
+        : item));
+    } catch (visionErr) {
+      const message = visionErr instanceof Error ? visionErr.message : "Image analysis failed.";
+      setUploadedDocs((previous) => previous.map((item) => item.localId === doc.localId
+        ? { ...item, vision_error: message }
+        : item));
+    } finally {
+      setVisionBusyId((current) => current === doc.localId ? null : current);
+    }
+  }
+
   async function uploadReport() {
     if (!file) {
       setError("Please choose a medical report first.");
@@ -388,7 +479,7 @@ export default function HomePage() {
       const newDoc: UploadedDoc = {
         ...data,
         localId,
-        document_id: data.document_id || localId,
+        document_id: data.document_id,
         filename: data.filename || file.name,
         text_preview: data.text_preview || extractedText,
         extracted_text: data.extracted_text || extractedText,
@@ -406,18 +497,7 @@ export default function HomePage() {
 
       if (isImageFile(newDoc.filename)) {
         if (newDoc.vision_available && newDoc.document_id) {
-          try {
-            const visionResponse = await fetch(API + "/api/documents/vision-summarize", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ document_id: newDoc.document_id, patient_id: data.patient_id || patientId.trim() || "OMNI-DEMO-001" }),
-            });
-            const vision = (await readResponse(visionResponse)) as VisionSummary;
-            setUploadedDocs((previous) => previous.map((doc) => doc.localId === newDoc.localId ? { ...doc, vision_summary: vision } : doc));
-          } catch (visionErr) {
-            const visionError = visionErr instanceof Error ? visionErr.message : "Image analysis failed.";
-            setUploadedDocs((previous) => previous.map((doc) => doc.localId === newDoc.localId ? { ...doc, vision_error: visionError } : doc));
-          }
+          await analyzeUploadedImage(newDoc);
         } else {
           setUploadedDocs((previous) => previous.map((doc) => doc.localId === newDoc.localId
             ? { ...doc, vision_error: "Image analysis is not configured. Set OLLAMA_VISION_MODEL to an installed Ollama vision model and restart the backend." }
@@ -567,25 +647,23 @@ export default function HomePage() {
             <input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search evidence and reports..."
+              placeholder="Search patients, reports, or ask a clinical question..."
               aria-label="Search workspace"
             />
 
-            <span className="omni-shortcut">Ctrl K</span>
+            <span className="omni-shortcut">⌘ K</span>
           </div>
 
           <div className="omni-top-right">
-            <span className="omni-top-patient">
-              <Activity size={15} />
-              {patientId || "No patient selected"}
-            </span>
-
-            {health === "online" ? (
-              <span className="omni-top-online" role="status">
-                <span className="omni-status-dot" />
-                Online
+            {patientId && (
+              <span className="omni-top-patient">
+                <Activity size={15} />
+                {patientId}
               </span>
-            ) : (
+            )}
+
+            {/* Only surface backend health when something is wrong. */}
+            {health === "offline" && (
               <span
                 className="omni-top-online"
                 role="status"
@@ -603,6 +681,26 @@ export default function HomePage() {
               </span>
             )}
 
+            <button
+              type="button"
+              className="omni-bell"
+              aria-label={
+                NOTIFICATION_COUNT > 0
+                  ? `Notifications, ${NOTIFICATION_COUNT} unread`
+                  : "Notifications"
+              }
+              onClick={() => setNotice("Notifications are not connected yet.")}
+            >
+              <Bell size={19} />
+              {NOTIFICATION_COUNT > 0 && (
+                <span className="omni-bell-badge" aria-hidden="true">
+                  {NOTIFICATION_COUNT}
+                </span>
+              )}
+            </button>
+
+            <span className="omni-top-divider" aria-hidden="true" />
+
             {/* Profile dropdown */}
             <div className="omni-profile-wrapper" ref={profileRef}>
               <button
@@ -616,11 +714,23 @@ export default function HomePage() {
                 aria-expanded={profileOpen}
                 title="User profile"
               >
-                <span className="omni-profile-icon">
-                  <UserRound size={20} />
-                </span>
+                {avatarOk ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    className="omni-profile-avatar"
+                    src="/avatar.jpg"
+                    alt=""
+                  />
+                ) : (
+                  <span className="omni-profile-avatar" aria-hidden="true">
+                    ZK
+                  </span>
+                )}
 
-                <span className="omni-profile-name">ZK</span>
+                <span className="omni-profile-meta">
+                  <strong>Dr. Zaid Kidwai</strong>
+                  <span>Clinician</span>
+                </span>
 
                 <ChevronDown
                   size={15}
@@ -724,68 +834,62 @@ export default function HomePage() {
             </div>
           )}
 
+          <section className="omni-home-hero" aria-labelledby="workspace-title">
+            <div className="omni-home-hero-copy">
+              <p className="omni-hero-greeting">{greeting}, Dr. Kidwai <span aria-hidden="true">👋</span></p>
+              <h1 id="workspace-title">Smarter Clinical Decisions.<br /><span>Better Patient Care.</span></h1>
+              <p className="omni-page-description">Upload reports, explore evidence, and get clinician-approved insights — all in one place.</p>
+              <div className="omni-hero-actions">
+                <button type="button" className="omni-hero-action" onClick={() => document.getElementById("upload-report-section")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+                  <UploadCloud size={16} /> Upload Medical Report <ArrowRight size={16} />
+                </button>
+              </div>
+            </div>
+
+            {/* Shield card (the report cards are part of the background image). */}
+            <div className="omni-hud-card hud-shield">
+              <span className="hud-shield-icon"><ShieldCheck size={22} /></span>
+              <span className="hud-shield-text">
+                <strong>Evidence-based.</strong>
+                <strong>Clinician in Control.</strong>
+              </span>
+            </div>
+          </section>
+
+          <div className="omni-home-stats" aria-label="Workspace summary">
+            <article className="omni-stat-card blue"><span className="omni-stat-icon"><UserRound size={21} /></span><div><strong>{new Set(uploadedDocs.map((doc) => doc.patient_id).filter(Boolean)).size}</strong><span>Patients in workspace</span></div></article>
+            <article className="omni-stat-card purple"><span className="omni-stat-icon"><FileText size={21} /></span><div><strong>{uploadedDocs.length}</strong><span>Reports uploaded</span></div></article>
+            <article className="omni-stat-card green"><span className="omni-stat-icon"><CheckCircle2 size={21} /></span><div><strong>{uploadedDocs.filter((doc) => doc.status === "ready").length}</strong><span>Reports ready</span></div></article>
+            <article className="omni-stat-card orange"><span className="omni-stat-icon"><Activity size={21} /></span><div><strong>{brief ? "Ready" : "—"}</strong><span>Clinical brief</span></div></article>
+          </div>
+
           <div className="omni-workspace-grid">
             <main className="omni-workspace">
-              <div className="omni-page-heading">
-                <div className="omni-page-heading-icon">
-                  <Activity size={29} />
+              <section className="omni-card omni-clinical-workflow">
+                <div className="omni-dashboard-section-head">
+                  <div><span className="omni-dashboard-icon"><Activity size={18} /></span><div><h2>Clinical Workflow</h2><p>From report to action in four simple steps</p></div></div>
+                  <Link href="/knowledge-graph" className="omni-dashboard-link">Explore intelligence <ArrowRight size={13} /></Link>
                 </div>
-
-                <div>
-                  <p className="omni-eyebrow">CLINICAL AI WORKSPACE</p>
-                  <h1>Clinical Report Workspace</h1>
-
-                  <p className="omni-page-description">
-                    Upload medical reports, review extracted information, and
-                    generate an evidence-aware clinical brief.
-                  </p>
+                <div className="omni-flow-tiles">
+                  <button type="button" className="omni-flow-tile blue" onClick={() => document.getElementById("upload-report-section")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+                    <span className="omni-flow-index">1</span><FileText size={24} /><strong>Patient Data</strong><small>Reports, lab results, medical images</small>
+                  </button>
+                  <ArrowRight className="omni-flow-arrow" size={18} />
+                  <button type="button" className="omni-flow-tile cyan" disabled={!uploaded} onClick={() => document.getElementById("review-extracted-section")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+                    <span className="omni-flow-index">2</span><Search size={24} /><strong>Clinical Review</strong><small>Extract, verify, and find gaps</small>
+                  </button>
+                  <ArrowRight className="omni-flow-arrow" size={18} />
+                  <Link href="/knowledge-graph" className="omni-flow-tile purple">
+                    <span className="omni-flow-index">3</span><Network size={24} /><strong>Evidence Intelligence</strong><small>Research and guidelines</small>
+                  </Link>
+                  <ArrowRight className="omni-flow-arrow" size={18} />
+                  <button type="button" className="omni-flow-tile green" disabled={!uploaded} onClick={() => document.getElementById("generate-brief-section")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
+                    <span className="omni-flow-index">4</span><ShieldCheck size={24} /><strong>Clinical Brief</strong><small>Clinician-reviewed options</small>
+                  </button>
                 </div>
-              </div>
+              </section>
 
-              <div className="omni-workflow">
-                <div className="omni-workflow-step">
-                  <span
-                    className={`omni-workflow-number ${uploaded ? "done" : ""}`}
-                  >
-                    1
-                  </span>
-
-                  <div>
-                    <strong>Upload Report</strong>
-                    <span>PDF, CSV, TXT, Image, Markdown</span>
-                  </div>
-                </div>
-
-                <div className="omni-workflow-step">
-                  <span
-                    className={`omni-workflow-number ${uploaded ? "done" : ""}`}
-                  >
-                    2
-                  </span>
-
-                  <div>
-                    <strong>Review Extracted Content</strong>
-                    <span>Structured, readable format</span>
-                  </div>
-                </div>
-
-                <div className="omni-workflow-step">
-                  <span
-                    className={`omni-workflow-number ${
-                      brief?.generation_status === "success" ? "done" : ""
-                    }`}
-                  >
-                    3
-                  </span>
-
-                  <div>
-                    <strong>Generate Clinical Brief</strong>
-                    <span>Evidence-aware insights</span>
-                  </div>
-                </div>
-              </div>
-
-              <section className="omni-card">
+              <section className="omni-card" id="upload-report-section">
                 <div className="omni-section-header">
                   <div className="omni-section-title-wrap">
                     <span className="omni-step-number">1</span>
@@ -1011,6 +1115,7 @@ export default function HomePage() {
               {!uploaded && (
                 <section
                   className="omni-card"
+                  id="review-extracted-section"
                   aria-disabled="true"
                   style={{ opacity: 0.6, marginTop: 16 }}
                 >
@@ -1036,26 +1141,28 @@ export default function HomePage() {
               )}
 
               {uploaded && (
-                <StructuredReport
-                  key={uploaded.localId}
-                  filename={uploaded.filename}
-                  documentId={uploaded.document_id}
-                  patientId={uploaded.patient_id || extractedPatientId}
-                  text={uploaded.extracted_text || uploaded.text_preview || ""}
-                  characters={
-                    uploaded.characters_extracted ??
-                    (uploaded.extracted_text || uploaded.text_preview || "")
-                      .length
-                  }
-                  structuredReport={
-                    uploaded.structured_report ?? uploaded.structuredReport
-                  }
-                  status={uploaded.status}
-                  error={uploaded.error}
-                  fileUrl={uploaded.fileUrl}
-                  mimeType={uploaded.mimeType}
-                  onRemove={removeReport}
-                />
+                <div id="review-extracted-section">
+                  <StructuredReport
+                    key={uploaded.localId}
+                    filename={uploaded.filename}
+                    documentId={uploaded.document_id}
+                    patientId={uploaded.patient_id || extractedPatientId}
+                    text={uploaded.extracted_text || uploaded.text_preview || ""}
+                    characters={
+                      uploaded.characters_extracted ??
+                      (uploaded.extracted_text || uploaded.text_preview || "")
+                        .length
+                    }
+                    structuredReport={
+                      uploaded.structured_report ?? uploaded.structuredReport
+                    }
+                    status={uploaded.status}
+                    error={uploaded.error}
+                    fileUrl={uploaded.fileUrl}
+                    mimeType={uploaded.mimeType}
+                    onRemove={removeReport}
+                  />
+                </div>
               )}
 
               {uploaded && isImageFile(uploaded.filename) && (
@@ -1091,14 +1198,19 @@ export default function HomePage() {
                       <small>Model: {uploaded.vision_summary.model}. A qualified clinician or radiologist must review the original image.</small>
                     </div>
                   ) : uploaded.vision_error ? (
-                    <p role="status" style={{ color: "#475569" }}>{uploaded.vision_error}</p>
+                    <div className="omni-image-analysis-error" role="status">
+                      <p>{uploaded.vision_error}</p>
+                      <button type="button" className="omni-button secondary" disabled={visionBusyId === uploaded.localId} onClick={() => void analyzeUploadedImage(uploaded)}>
+                        {visionBusyId === uploaded.localId ? <><LoaderCircle size={14} className="omni-spin" /> Analyzing image...</> : "Retry image analysis"}
+                      </button>
+                    </div>
                   ) : uploaded.vision_available ? (
-                    <p role="status">Image analysis is running…</p>
+                    <p role="status">{visionBusyId === uploaded.localId ? "Analyzing the image with the configured vision model..." : "Image analysis is ready."}</p>
                   ) : null}
                 </section>
               )}
 
-              <section className="omni-card" style={{ marginTop: 16 }}>
+              <section className="omni-card" id="generate-brief-section" style={{ marginTop: 16 }}>
                 <div className="omni-section-header">
                   <div className="omni-section-title-wrap">
                     <span className="omni-step-number purple">3</span>
@@ -1162,15 +1274,11 @@ export default function HomePage() {
               </footer>
             </main>
 
-            <StatusSidebar
-              filename={uploaded?.filename || ""}
-              patientId={graphPatientId || patientId}
-              characters={characters}
-            >
+            <StatusSidebar>
               <KnowledgeGraphPanel
                 patientId={graphPatientId}
                 patientState={graphPatientState}
-                refreshKey={`${uploaded?.localId ?? "empty"}-${uploaded?.status ?? ""}-${generating ? "rag" : "idle"}`}
+                refreshKey={`${uploaded?.localId ?? "empty"}-${uploaded?.status ?? ""}`}
                 compact
               />
             </StatusSidebar>

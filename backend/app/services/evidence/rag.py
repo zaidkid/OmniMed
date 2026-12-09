@@ -171,7 +171,8 @@ GENERIC_QUERY_TERMS = {
     "family", "health", "care", "test", "tests", "doctor", "provider", "symptom",
     "symptoms", "treatment", "treatments", "risk", "type", "condition",
     "conditions", "problem", "problems", "management", "disease", "diseases",
-    "signs", "years", "year", "old", "male", "female", "daily", "dose",
+    "signs", "years", "year", "old", "male", "female", "daily", "dose",     
+    "high", "low", "normal", "elevated", "abnormal", "pending", "reported",
 }
 QUERY_STOPWORDS = {
     "about", "after", "again", "against", "all", "also", "and", "any", "are",

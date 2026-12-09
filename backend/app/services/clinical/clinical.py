@@ -12,7 +12,7 @@ from app.services.evidence.evidence import (
     evidence_context,
 )
 from app.services.ai.llm import (
-    BRIEF_ANSWER_NUM_PREDICT, BRIEF_THINK_BUDGET_CHARS,
+    BRIEF_ANSWER_NUM_PREDICT, BRIEF_NUM_PREDICT,
     BRIEF_THINK_BUDGET_SECONDS, BRIEF_THINK_ENABLED,
     ollama_generate, ollama_generate_stream, ollama_model_status,
 )
@@ -268,12 +268,27 @@ def attach_verification(
 
 MAX_QUERY_CONDITIONS = 3
 MAX_QUERY_SYMPTOMS = 3
-MAX_EVIDENCE_QUERIES = 2
+MAX_EVIDENCE_QUERIES = 6  # rag.py supports up to 6 sub-queries
 GENERIC_QUESTION_TERMS = {
     "summarize", "summary", "important", "findings", "identify", "uncertainties",
     "uncertainty", "list", "clinician", "review", "clinical", "patient", "report",
     "available", "information", "evidence", "please", "provide", "the", "a", "an",
     "and", "or", "to", "what", "should", "for", "with", "about", "of", "in",
+}
+
+# Clean topic queries for common labs/symptoms. Searching the raw lab name
+# ("hs-Troponin") or a result row ("... High") matches poorly or on flag words.
+LAB_TOPICS = {
+    "troponin": "troponin test heart attack",
+    "creatinine": "creatinine kidney function",
+    "egfr": "kidney function eGFR",
+    "hba1c": "HbA1c type 2 diabetes",
+}
+# Single-word conditions search poorly ("hypertension" misses the "High Blood Pressure" page).
+CONDITION_TOPICS = {"hypertension": "hypertension high blood pressure"}
+SYMPTOM_TOPICS = {
+    r"chest (?:pain|discomfort)": "chest pain heart attack",
+    r"shortness of breath|dyspnea": "shortness of breath",
 }
 
 
@@ -288,12 +303,24 @@ def _clean_items(values: Any) -> list[str]:
     return cleaned
 
 
+def _lab_topic_queries(state: PatientState) -> list[str]:
+    """Topic queries from lab names and report symptoms (no flags, units or hyphens)."""
+    out: list[str] = []
+    for event in state.timeline or []:
+        name = str(getattr(event, "name", "") or "").lower()
+        out += [topic for key, topic in LAB_TOPICS.items() if key in name]
+    text = report_text(state).lower()
+    out += [topic for pattern, topic in SYMPTOM_TOPICS.items() if re.search(pattern, text)]
+    return out
+
+
 def _report_evidence_queries(notes: Any) -> list[str]:
     """Extract short, explicit clinical topics from uploaded report text.
 
     The upload flow keeps the original report in notes. Prefer labeled
-    diagnoses/findings and abnormal result lines over sending the whole report
-    or a generic instruction to semantic search.
+    diagnoses/findings over sending the whole report or a generic instruction
+    to semantic search. Result rows are deliberately not used: they carry flag
+    words such as "High" that match unrelated pages.
     """
     text = "\n".join(str(value) for value in (notes or []) if value)
     text = re.sub(r"(?im)^\s*Uploaded report\s*:\s*[^\n]*", "", text)
@@ -312,28 +339,16 @@ def _report_evidence_queries(notes: Any) -> list[str]:
         if value:
             queries.append(value[:180])
 
-    # Some reports have table rows rather than labeled prose. Retain concise
-    # rows that carry an explicit abnormality marker; do not infer a diagnosis.
-    for line in re.split(r"[\r\n]+|(?<=[.!?])\s+", text):
-        compact = re.sub(r"\s+", " ", line).strip()
-        if len(compact) < 4 or len(compact) > 240:
-            continue
-        if re.search(r"\b(high|low|abnormal|critical|positive|elevated|decreased)\b", compact, re.I):
-            queries.append(compact[:180])
-        if len(queries) >= MAX_EVIDENCE_QUERIES:
-            break
-    return queries
+    return queries[:2]
 
 
 def build_evidence_queries(state: PatientState, clinical_question=None) -> list[str]:
     """Build patient-specific searches from structured facts and report text."""
-    queries = _clean_items(state.conditions)[:MAX_QUERY_CONDITIONS]
-    queries.extend(_clean_items(state.symptoms)[:MAX_QUERY_SYMPTOMS])
-
-    timeline_names = _clean_items(
-        getattr(event, "name", None) for event in (state.timeline or [])
+    queries = _lab_topic_queries(state)
+    queries.extend(
+        CONDITION_TOPICS.get(c.lower(), c) for c in _clean_items(state.conditions)[:MAX_QUERY_CONDITIONS]
     )
-    queries.extend(timeline_names[:2])
+    queries.extend(_clean_items(state.symptoms)[:MAX_QUERY_SYMPTOMS])
     queries.extend(_report_evidence_queries(state.notes))
 
     if clinical_question:
@@ -372,7 +387,7 @@ def safe_evidence_text(evidence: list[dict[str, Any]]) -> str:
 
 
 MAX_NOTE_CHARS = 2400
-MAX_EVIDENCE_CHARS = 800
+MAX_EVIDENCE_CHARS = 1400  # was 800: let the prompt include more than one source card
 
 
 def compact_patient(state: PatientState) -> str:
@@ -411,6 +426,7 @@ Rules:
 - Use only facts in PATIENT. Never invent values, history or measurements. Quote numbers exactly as written in PATIENT, with units. Do not calculate new numbers (differences, percentages); describe trends in words.
 - No diagnoses, prescriptions, doses or orders. Write neutral observations or questions, not instructions.
 - Phrase clinical_possibilities as uncertain (for example "could be consistent with").
+- uncertainty: phrase every item with "unclear" or "not confirmed", e.g. "Cause of elevated hs-Troponin is unclear".
 - recommended_review lists what the clinician may wish to review or clarify, as neutral noun phrases.
 - EVIDENCE is background reference, not patient data.
 - urgency: "emergent" if the findings could indicate an immediately life-threatening condition, "urgent" if prompt review is warranted, otherwise "routine". When unsure, choose the higher level.
@@ -494,7 +510,7 @@ async def generate_clinical_brief(
 
     try:
         evidence_start = time.perf_counter()
-        evidence = search_evidence(evidence_queries, top_k=3) if evidence_queries else []
+        evidence = search_evidence(evidence_queries, top_k=8) if evidence_queries else []
         print(f"[OmniMed] Evidence retrieval: {time.perf_counter() - evidence_start:.2f}s")
         print(f"[OmniMed] Retrieved {len(evidence)} evidence chunks.")
     except Exception as error:
@@ -616,7 +632,7 @@ async def generate_clinical_brief_stream(state: PatientState, clinical_question=
     evidence_start = time.perf_counter()
     try:
         evidence = (
-            await asyncio.to_thread(search_evidence, evidence_queries, top_k=3) or []
+            await asyncio.to_thread(search_evidence, evidence_queries, top_k=8) or []
             if evidence_queries
             else []
         )
@@ -655,7 +671,7 @@ async def generate_clinical_brief_stream(state: PatientState, clinical_question=
             "warn" if slow else "info")
     if BRIEF_THINK_ENABLED:
         yield log_event(
-            f"Showing Qwen thinking for up to {BRIEF_THINK_BUDGET_SECONDS:g} seconds, then switching to the concise answer.")
+            f"Displaying Qwen reasoning for up to {BRIEF_THINK_BUDGET_SECONDS:g} seconds; the same inference continues to the answer.")
     else:
         yield log_event("Qwen thinking is disabled for this brief to minimize latency.")
     yield log_event("Sending request to LLM...")
@@ -666,11 +682,16 @@ async def generate_clinical_brief_stream(state: PatientState, clinical_question=
     phase = "llm_generation"
     llm_start = time.perf_counter()
     last_error: Exception | None = None
+    thinking_display_started: float | None = None
+    thinking_display_closed = False
     try:
         async for item in ollama_generate_stream(
             prompt, output_schema=CLINICAL_BRIEF_SCHEMA, think=BRIEF_THINK_ENABLED,
-            think_budget_seconds=BRIEF_THINK_BUDGET_SECONDS,
-            think_budget_chars=BRIEF_THINK_BUDGET_CHARS,
+            num_predict=BRIEF_NUM_PREDICT,
+            # Keep the inference request alive; interrupting Qwen here forced
+            # a second full prompt pass just to switch from thinking to answer.
+            think_budget_seconds=None,
+            think_budget_chars=None,
             answer_num_predict=BRIEF_ANSWER_NUM_PREDICT,
         ):
             kind = item.get("type")
@@ -681,11 +702,25 @@ async def generate_clinical_brief_stream(state: PatientState, clinical_question=
                     "warn" if item["seconds"] > 10 else "info")
             elif kind == "thinking" and item.get("text"):
                 state_info["thinking_available"] = True
-                yield {"type": "thinking", "text": item["text"]}
+                if thinking_display_started is None:
+                    thinking_display_started = time.perf_counter()
+                elapsed = time.perf_counter() - thinking_display_started
+                if elapsed < BRIEF_THINK_BUDGET_SECONDS:
+                    yield {"type": "thinking", "text": item["text"]}
+                elif not thinking_display_closed:
+                    thinking_display_closed = True
+                    state_info["thinking_seconds"] = BRIEF_THINK_BUDGET_SECONDS
+                    yield {"type": "thinking_end", "seconds": BRIEF_THINK_BUDGET_SECONDS, "limited": True}
+                    yield log_event(
+                        f"Stopped displaying reasoning after {BRIEF_THINK_BUDGET_SECONDS:g}s; Qwen continues the same inference to finish the brief.")
             elif kind == "thinking_end":
-                state_info["thinking_seconds"] = item.get("seconds")
-                yield {"type": "thinking_end", "seconds": item.get("seconds"),
-                       "limited": bool(item.get("limited"))}
+                actual_seconds = item.get("seconds")
+                display_seconds = min(float(actual_seconds or 0), BRIEF_THINK_BUDGET_SECONDS)
+                state_info["thinking_seconds"] = display_seconds
+                if not thinking_display_closed:
+                    thinking_display_closed = True
+                    yield {"type": "thinking_end", "seconds": display_seconds,
+                           "limited": bool(actual_seconds and actual_seconds > BRIEF_THINK_BUDGET_SECONDS)}
             elif kind == "thinking_budget":
                 yield log_event(
                     f"Reasoning limited to {item['seconds']}s / {item['characters']:,} characters "
